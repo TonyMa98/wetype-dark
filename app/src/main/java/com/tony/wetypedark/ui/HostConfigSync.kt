@@ -29,6 +29,7 @@ internal object HostConfigSync {
         root.put("platform_mode", prefs.getInt(LocalConfig.KEY_PLATFORM, 0))
         root.put("block_update", prefs.getBoolean(LocalConfig.KEY_BLOCK_WETYPE_UPDATE, true))
         root.put("frosted_enabled", prefs.getBoolean(LocalConfig.KEY_FROSTED_ENABLED, true))
+        root.put("miui_bottom_bar", prefs.getBoolean(LocalConfig.KEY_MIUI_BOTTOM, true))
 
         val f = java.io.File(context.cacheDir, "wetype-dark-host.json")
         if (runCatching { f.writeText(root.toString()) }.isFailure) return

@@ -12,8 +12,8 @@ android {
         // COUI-Kit 要求 minSdk >= 31；1119 原来是 27
         minSdk = 31
         targetSdk = 37
-        versionCode = 2
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "1.1"
     }
 
     buildTypes {

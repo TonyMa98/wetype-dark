@@ -109,6 +109,12 @@ object HostConfig {
     /** 屏蔽微信输入法自动更新 */
     fun blockUpdate(): Boolean = obj()?.optBoolean("block_update", true) ?: true
 
+    /**
+     * 澎湃「全面屏键盘优化」底栏：让系统在微信输入法键盘下方也挂上
+     * 小米那条「收起 / 切换输入法」栏（只在 HyperOS 上有效）。
+     */
+    fun miuiBottomBar(): Boolean = obj()?.optBoolean("miui_bottom_bar", true) ?: true
+
     /** 面板磨砂开关（关掉 = 纯色面板） */
     fun frostedEnabled(): Boolean = obj()?.optBoolean("frosted_enabled", true) ?: true
 }

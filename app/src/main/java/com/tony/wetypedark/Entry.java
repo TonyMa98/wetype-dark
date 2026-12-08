@@ -1481,6 +1481,8 @@ public final class Entry extends XposedModule {
     private java.lang.reflect.Method hostSkinGetManager;
     private java.lang.reflect.Method hostSkinCurrent;
     private java.lang.reflect.Method hostSkinSet;
+    /** 宿主皮肤表只打印一次 */
+    private volatile boolean skinDumped;
     private final Map<Class<?>, java.lang.reflect.Method> keyRectMethods =
             new java.util.concurrent.ConcurrentHashMap<>();
     private volatile String lastFnSig = "";
@@ -1573,11 +1575,41 @@ public final class Entry extends XposedModule {
         processName = param.getProcessName();
     }
 
+    /** 当前模块实例，供 MiuiBottomUnlock 之类的工具类读取实时皮肤配色 */
+    private static volatile Entry sSelf;
+
+    /** 面板配色真正落到键盘上的时候通知一声，澎湃底栏好跟着改色 */
+    public interface PanelWatcher {
+        void onPanelApplied(int color, int radiusDp);
+    }
+
+    private static volatile PanelWatcher panelWatcher;
+
+    public static void setPanelWatcher(PanelWatcher w) {
+        panelWatcher = w;
+    }
+
+    public static int panelColorNow() {
+        Entry e = sSelf;
+        return e == null ? 0 : e.panelColor;
+    }
+
+    /** 真正贴到键盘上的面板色（可能和 panelColor 不同：悬浮键盘 / 直角 / 主题切换中间态） */
+    public static int appliedPanelColorNow() {
+        Entry e = sSelf;
+        return e == null ? 0 : e.appliedColor;
+    }
+
+    public static int panelRadiusDpNow() {        Entry e = sSelf;
+        return e == null ? (int) RADIUS_DP : e.panelRadiusDp;
+    }
+
     @Override
     public void onPackageLoaded(XposedModuleInterface.PackageLoadedParam param) {
         if (!PKG.equals(param.getPackageName())) {
             return;
         }
+        sSelf = this;
         if (processName == null || !processName.endsWith(PROCESS)) {
             // 主进程 / 其它进程：只装「屏蔽更新」。
             // 升级弹窗、下载、安装都在主进程里跑（IPC 回调 MainProcessIPCService 里也会调安装），
@@ -1589,6 +1621,11 @@ public final class Entry extends XposedModule {
                 log(Log.ERROR, TAG, "update block install failed", t);
             }
             return;
+        }
+        try {
+            MiuiBottomUnlock.INSTANCE.install(this, param.getDefaultClassLoader());
+        } catch (Throwable t) {
+            probe("miui install from onPackageLoaded failed: " + t);
         }
         try {
             installAttachWatcher();
@@ -2487,7 +2524,11 @@ public final class Entry extends XposedModule {
         }
     }
 
-    /** 宿主的 ImeSkinManager（skin.e 单例）里的皮肤管理器；类还没加载就返回 null，下次再试 */
+    /**
+     * 宿主的皮肤管理器（skin.e 单例）。4.0.1 里是 s()/j(int)，4.0.2 换成了 r()/i(int)，
+     * 而且同名 s() 改成了返回 Theme —— 写死方法名会直接 NoSuchMethodException，
+     * 皮肤切不过去，看上去就是「暗色/极暗还在用亮色皮肤改出来的颜色」。所以按签名找。
+     */
     private Object hostSkinManager(ClassLoader cl) throws Exception {
         if (hostSkinGetManager == null) {
             Class<?> skinCls = Class.forName(
@@ -2501,14 +2542,105 @@ public final class Entry extends XposedModule {
             return null;
         }
         if (hostSkinCurrent == null) {
-            hostSkinCurrent = mgr.getClass().getDeclaredMethod("s");
-            hostSkinCurrent.setAccessible(true);
+            hostSkinCurrent = findSkinGetter(mgr.getClass());
         }
         if (hostSkinSet == null) {
-            hostSkinSet = mgr.getClass().getDeclaredMethod("j", int.class);
-            hostSkinSet.setAccessible(true);
+            hostSkinSet = findSkinSetter(mgr.getClass());
+        }
+        if (!skinDumped) {
+            skinDumped = true;
+            dumpHostSkins(mgr);
         }
         return mgr;
+    }
+
+    /** 当前皮肤序号：无参、返回 int。优先 r / s / getCurrentSkin，其余同签名兜底 */
+    private java.lang.reflect.Method findSkinGetter(Class<?> cls) {
+        java.lang.reflect.Method fallback = null;
+        for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
+            if (m.getParameterCount() != 0 || m.getReturnType() != int.class) {
+                continue;
+            }
+            String n = m.getName();
+            if ("r".equals(n) || "s".equals(n) || "getCurrentSkin".equals(n)) {
+                m.setAccessible(true);
+                return m;
+            }
+            if (fallback == null) {
+                fallback = m;
+            }
+        }
+        if (fallback != null) {
+            fallback.setAccessible(true);
+        }
+        return fallback;
+    }
+
+    /** 切换皮肤：(int)->void。优先 i / j / changeSkin / setCurrentSkin，其余同签名兜底 */
+    private java.lang.reflect.Method findSkinSetter(Class<?> cls) {
+        java.lang.reflect.Method fallback = null;
+        for (java.lang.reflect.Method m : cls.getDeclaredMethods()) {
+            if (m.getParameterCount() != 1 || m.getParameterTypes()[0] != int.class
+                    || m.getReturnType() != void.class) {
+                continue;
+            }
+            String n = m.getName();
+            if ("i".equals(n) || "j".equals(n) || "changeSkin".equals(n)
+                    || "setCurrentSkin".equals(n)) {
+                m.setAccessible(true);
+                return m;
+            }
+            if (fallback == null) {
+                fallback = m;
+            }
+        }
+        if (fallback != null) {
+            fallback.setAccessible(true);
+        }
+        return fallback;
+    }
+
+    /** 宿主到底注册了哪几套皮肤：打序号 + styleRes，用来确认暗色皮肤的编号 */
+    private void dumpHostSkins(Object mgr) {
+        try {
+            StringBuilder sb = new StringBuilder("host skins:");
+            for (Field f : mgr.getClass().getDeclaredFields()) {
+                if (!android.util.SparseArray.class.isAssignableFrom(f.getType())) {
+                    continue;
+                }
+                f.setAccessible(true);
+                Object v = f.get(mgr);
+                if (!(v instanceof android.util.SparseArray)) {
+                    continue;
+                }
+                android.util.SparseArray<?> arr = (android.util.SparseArray<?>) v;
+                for (int i = 0; i < arr.size(); i++) {
+                    Object item = arr.valueAt(i);
+                    String style = "?";
+                    if (item != null) {
+                        try {
+                            Method g = item.getClass().getDeclaredMethod("getStyleRes");
+                            g.setAccessible(true);
+                            style = String.valueOf(g.invoke(item));
+                        } catch (Throwable ignore) {
+                        }
+                    }
+                    sb.append(' ').append(arr.keyAt(i)).append("=style").append(style);
+                }
+            }
+            String cur = "?";
+            try {
+                if (hostSkinCurrent != null) {
+                    cur = String.valueOf(hostSkinCurrent.invoke(mgr));
+                }
+            } catch (Throwable ignore) {
+            }
+            probe(sb + " cur=" + cur
+                    + " getter=" + (hostSkinCurrent == null ? "null" : hostSkinCurrent.getName())
+                    + " setter=" + (hostSkinSet == null ? "null" : hostSkinSet.getName()));
+        } catch (Throwable t) {
+            probe("dump host skins failed: " + t);
+        }
     }
 
     /** 按键 id（宿主自绘按键用 K() 取） */
@@ -6305,6 +6437,12 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
             Object self = chain.getThisObject();
             if (self != null && "com.tencent.wetype.HldApplication".equals(self.getClass().getName())) {
                 log(Log.INFO, TAG, "HldApplication attached, start polling IME service");
+                // 澎湃底栏：必须在 IME 服务/窗口创建之前装好，晚一步框架那边已经判定「不支持」了
+                try {
+                    MiuiBottomUnlock.INSTANCE.install(this, self.getClass().getClassLoader());
+                } catch (Throwable t) {
+                    probe("miui bottom unlock install failed: " + t);
+                }
                 startPolling();
             }
             return result;
@@ -6767,6 +6905,15 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
         if (themeJustChanged) {
             themeJustChanged = false;
             repaintForTheme(panel);
+        }
+
+        // 面板真色通知给澎湃底栏（它建得比皮肤早，不跟着改就一直是默认亮灰）
+        PanelWatcher w = panelWatcher;
+        if (w != null && !floating) {
+            try {
+                w.onPanelApplied(panelColor, panelRadiusDp);
+            } catch (Throwable ignore) {
+            }
         }
     }
 

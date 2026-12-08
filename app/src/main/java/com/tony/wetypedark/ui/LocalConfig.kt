@@ -14,6 +14,7 @@ object LocalConfig {
     const val KEY_FROSTED_ENABLED = "frosted_enabled"
     const val KEY_BLOCK_WETYPE_UPDATE = "block_wetype_update"
     const val KEY_PLATFORM = "platform"
+    const val KEY_MIUI_BOTTOM = "miui_bottom_bar"
     const val KEY_LIVE_COLORS_PC = "live_colors_pc"
 
     const val PLATFORM_COLOROS = 0

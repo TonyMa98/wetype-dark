@@ -82,6 +82,7 @@ class AppsActivity : ComponentActivity() {
     private var platform by mutableIntStateOf(LocalConfig.PLATFORM_COLOROS)
     private var frosted by mutableStateOf(true)
     private var updateBlock by mutableStateOf(true)
+    private var miuiBottom by mutableStateOf(true)
     private var liveHost by mutableStateOf(DefaultPcHost)
     private var editHostVisible by mutableStateOf(false)
     private var editHostValue by mutableStateOf("")
@@ -152,6 +153,8 @@ class AppsActivity : ComponentActivity() {
                 onFrostedChange = { onFrostedSelected(it) },
                 updateBlock = updateBlock,
                 onUpdateBlockChange = { onUpdateBlockSelected(it) },
+                miuiBottom = miuiBottom,
+                onMiuiBottomChange = { onMiuiBottomSelected(it) },
                 liveUrl = urlOf(liveHost),
                 onCopyLive = { copyToClipboard(urlOf(liveHost)) },
                 onEditLive = {
@@ -219,6 +222,9 @@ class AppsActivity : ComponentActivity() {
         updateBlock = runCatching {
             prefs().getBoolean(LocalConfig.KEY_BLOCK_WETYPE_UPDATE, true)
         }.getOrDefault(true)
+        miuiBottom = runCatching {
+            prefs().getBoolean(LocalConfig.KEY_MIUI_BOTTOM, true)
+        }.getOrDefault(true)
         liveHost = runCatching {
             prefs().getString(LocalConfig.KEY_LIVE_COLORS_PC, "") ?: ""
         }.getOrDefault("").ifEmpty { DefaultPcHost }
@@ -269,6 +275,14 @@ class AppsActivity : ComponentActivity() {
         HostConfigSync.sync(this)
         toast(if (v) "已开启背景模糊，下次唤起键盘生效" else "已关闭背景模糊，下次唤起键盘生效")
         // 不再 force-stop 微信输入法：会把它打进 stopped 状态，IME 唤不起来。
+    }
+
+    /** 澎湃「全面屏键盘优化」底栏开关：改完推给 :hld，下次唤起键盘生效 */
+    private fun onMiuiBottomSelected(v: Boolean) {
+        miuiBottom = v
+        prefs().edit().putBoolean(LocalConfig.KEY_MIUI_BOTTOM, v).apply()
+        HostConfigSync.sync(this)
+        toast(if (v) "已开启澎湃底栏，下次唤起键盘生效" else "已关闭澎湃底栏，下次唤起键盘生效")
     }
 
     private fun onUpdateBlockSelected(v: Boolean) {
@@ -437,6 +451,7 @@ class AppsActivity : ComponentActivity() {
                         put("exportedAt", System.currentTimeMillis())
                         put("app_modes", modeJson)
                         put("frosted_enabled", p.getBoolean(LocalConfig.KEY_FROSTED_ENABLED, true))
+                        put("miui_bottom_bar", p.getBoolean(LocalConfig.KEY_MIUI_BOTTOM, true))
                         put("block_wetype_update", p.getBoolean(LocalConfig.KEY_BLOCK_WETYPE_UPDATE, true))
                         put("platform_mode", p.getInt(LocalConfig.KEY_PLATFORM, 0))
                         putObject("gesture_settings", p.getString(ConfigStore.KEY_GESTURE_SETTINGS, null))
@@ -479,6 +494,7 @@ class AppsActivity : ComponentActivity() {
                 val ed = p.edit()
                 root.opt("app_modes")?.let { ed.putString(LocalConfig.KEY_APP_MODES, it.toString()) }
                 ed.putBoolean(LocalConfig.KEY_FROSTED_ENABLED, root.optBoolean("frosted_enabled", true))
+                ed.putBoolean(LocalConfig.KEY_MIUI_BOTTOM, root.optBoolean("miui_bottom_bar", true))
                 ed.putBoolean(LocalConfig.KEY_BLOCK_WETYPE_UPDATE, root.optBoolean("block_wetype_update", true))
                 ed.putInt(LocalConfig.KEY_PLATFORM, root.optInt("platform_mode", 0))
                 flatten(root.opt("gesture_settings"))?.let {

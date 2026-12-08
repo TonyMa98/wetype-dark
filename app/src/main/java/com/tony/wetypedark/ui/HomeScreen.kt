@@ -171,6 +171,8 @@ fun HomeScreen(
     onFrostedChange: (Boolean) -> Unit,
     updateBlock: Boolean,
     onUpdateBlockChange: (Boolean) -> Unit,
+    miuiBottom: Boolean,
+    onMiuiBottomChange: (Boolean) -> Unit,
     liveUrl: String,
     onCopyLive: () -> Unit,
     onEditLive: () -> Unit,
@@ -235,6 +237,8 @@ fun HomeScreen(
                     onFrostedChange = onFrostedChange,
                     updateBlock = updateBlock,
                     onUpdateBlockChange = onUpdateBlockChange,
+                    miuiBottom = miuiBottom,
+                    onMiuiBottomChange = onMiuiBottomChange,
                     liveUrl = liveUrl,
                     onCopyLive = onCopyLive,
                     onEditLive = onEditLive,
@@ -841,6 +845,8 @@ private fun SettingsPage(
     onFrostedChange: (Boolean) -> Unit,
     updateBlock: Boolean,
     onUpdateBlockChange: (Boolean) -> Unit,
+    miuiBottom: Boolean,
+    onMiuiBottomChange: (Boolean) -> Unit,
     liveUrl: String,
     onCopyLive: () -> Unit,
     onEditLive: () -> Unit,
@@ -972,6 +978,27 @@ private fun SettingsPage(
                         },
                     )
                 }
+                Divider(color = colors.divider)
+                Item(
+                    onClick = { onMiuiBottomChange(!miuiBottom) },
+                    icon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_row_hyperos_bottom),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    },
+                    title = {
+                        Text(
+                            text = "HyperOS底栏适配",
+                            style = rememberCouiTextStyle(CouiTextKind.ItemTitle),
+                            color = colors.title,
+                        )
+                    },
+                    trailing = {
+                        Switch(checked = miuiBottom, onCheckedChange = null, dark = dark)
+                    },
+                )
                 Divider(color = colors.divider)
                 Item(
                     onClick = { onUpdateBlockChange(!updateBlock) },
