@@ -121,6 +121,8 @@ public final class Entry extends XposedModule {
     private View candidateBaseWidthView;
     private int candidateBaseLeft = -1;
     private int candidateBaseMargin = -1;
+    /** 上一次由我们设到候选条上的 translationX，用来区分是不是宿主动的 */
+    private float candidateShiftLast = 0f;
     private boolean candidateWidthLogged;
 
     /** 网页调色的「按键底色」：0 = 不接管 */
@@ -1516,6 +1518,9 @@ public final class Entry extends XposedModule {
     private boolean logoLogged = false;
     private final Map<View, String> logoApplied = new WeakHashMap<>();
     private final Map<View, Drawable> logoSource = new WeakHashMap<>();
+    /** 已经挂了「绘制前替换」的 logo view，以及替换前临时压掉的 alpha */
+    private final Map<View, Boolean> logoHooked = new WeakHashMap<>();
+    private final Map<View, Float> logoAlphaBackup = new WeakHashMap<>();
     private boolean dumpRequested = false;
     /** 悬浮键盘第一次出现时自动 dump 一次视图树，方便定位「哪些层还在用宿主原生色」 */
     private boolean floatingDumped = false;
@@ -1602,6 +1607,21 @@ public final class Entry extends XposedModule {
 
     public static int panelRadiusDpNow() {        Entry e = sSelf;
         return e == null ? (int) RADIUS_DP : e.panelRadiusDp;
+    }
+
+    /** 皮肤配置里面板色的原始 alpha（磨砂要按它做半透，不能用被拍平的 0xFF） */
+    public static int panelAlphaNow() {
+        Entry e = sSelf;
+        if (e == null) return 0xFF;
+        int c = e.panelColor;
+        int a = android.graphics.Color.alpha(c);
+        return a == 0 ? 0xFF : a;
+    }
+
+    /** 面板磨砂半径（dp），弹层跟着用同一档 */
+    public static int blurRadiusDpNow() {
+        Entry e = sSelf;
+        return e == null ? DEFAULT_BLUR_RADIUS_DP : e.blurRadiusDp;
     }
 
     @Override
@@ -4206,11 +4226,37 @@ public final class Entry extends XposedModule {
             candidateShiftBound = strip;
             candidateBaseWidth = -1;
             candidateBaseLeft = -1;
-            strip.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
-                applyCandidateShiftNow((View) v, shift, l);
-            });
+            // 右移后内容会探出候选条右边界，父容器必须按边界裁掉，否则压在右边那根竖线上
+            if (strip.getParent() instanceof android.view.ViewGroup) {
+                android.view.ViewGroup row = (android.view.ViewGroup) strip.getParent();
+                if (!row.getClipChildren()) {
+                    row.setClipChildren(true);
+                }
+            }
+            // 只改 LayoutParams 的话，要等宿主下一轮布局才生效，
+            // 第一次打字那一帧必然先看到原位。改成 onPreDraw 里设 translationX：
+            // 它在本帧 draw 之前生效，没有那一帧的空窗
+            strip.getViewTreeObserver().addOnPreDrawListener(
+                    new android.view.ViewTreeObserver.OnPreDrawListener() {
+                        @Override
+                        public boolean onPreDraw() {
+                            float cur = strip.getTranslationX();
+                            // 只接管「原值 0」或「我们自己设的值」，宿主若拿 translationX 做别的就让它去
+                            if (cur == 0f || Math.abs(cur - candidateShiftLast) < 0.5f) {
+                                if (Math.abs(cur - shift) >= 0.5f) {
+                                    strip.setTranslationX(shift);
+                                }
+                            }
+                            candidateShiftLast = shift;
+                            return true;
+                        }
+                    });
+            probe("candidate shift -> preDraw translationX shiftPx=" + shift);
         }
-        applyCandidateShiftNow(strip, shift, strip.getLeft());
+        if (Math.abs(strip.getTranslationX() - shift) >= 0.5f) {
+            strip.setTranslationX(shift);
+            candidateShiftLast = shift;
+        }
     }
 
     private boolean candRowLogged;
@@ -7089,6 +7135,21 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
                 + " w=" + topGlowWidthPx + " blur=" + topGlowBlurPx);
     }
 
+    /** 给弹层（剪切板）复制一条和面板同参数的高光描边 */
+    public static Drawable newTopGlow(float radius) {
+        Entry e = sSelf;
+        if (e == null) {
+            return null;
+        }
+        try {
+            TopGlowDrawable glow = new TopGlowDrawable();
+            e.applyTopGlow(glow, radius);
+            return glow;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
     private static TopGlowDrawable findGlowLayer(Drawable bg) {
         if (!(bg instanceof TopRoundDrawable)) {
             return null;
@@ -7147,30 +7208,74 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
             if (!(v instanceof android.widget.ImageView)) {
                 continue;
             }
-            android.widget.ImageView iv = (android.widget.ImageView) v;
-            if (iv.getWidth() <= 0 || iv.getHeight() <= 0) {
-                continue;
+            final android.widget.ImageView iv = (android.widget.ImageView) v;
+            // logo 原图就是微信的品牌绿。我们只能「事后替换 drawable」，
+            // 所以屏幕上必然先出现一帧绿。这里先把它藏起来，
+            // 挂到下一次绘制之前再换，换完（或者换不了）立刻恢复，
+            // 用户就看不到那一下闪绿
+            if (!logoHooked.containsKey(iv)) {
+                logoHooked.put(iv, Boolean.TRUE);
+                logoAlphaBackup.put(iv, iv.getAlpha());
+                iv.setAlpha(0f);
+                iv.getViewTreeObserver().addOnPreDrawListener(
+                        new android.view.ViewTreeObserver.OnPreDrawListener() {
+                            @Override
+                            public boolean onPreDraw() {
+                                if (iv.getWidth() <= 0 || iv.getHeight() <= 0) {
+                                    return true;
+                                }
+                                try {
+                                    applyOneLogo(iv);
+                                } finally {
+                                    Float a = logoAlphaBackup.remove(iv);
+                                    iv.setAlpha(a == null ? 1f : a);
+                                }
+                                try {
+                                    iv.getViewTreeObserver().removeOnPreDrawListener(this);
+                                } catch (Throwable ignored) {
+                                }
+                                return true;
+                            }
+                        });
             }
+            applyOneLogo(iv);
+        }
+    }
+
+    /** 把某个 logo ImageView 换成我们的两色调 drawable；按 key 去重，可重复调用 */
+    private void applyOneLogo(android.widget.ImageView iv) {
+        int icon = logoIconColor;
+        int circle = logoCircleColor;
+        if (icon == 0 && circle == 0) {
+            return;
+        }
+        if (iv.getWidth() <= 0 || iv.getHeight() <= 0) {
+            return;
+        }
+        try {
             Drawable cur = iv.getDrawable();
             Drawable src = logoSource.get(iv);
-            if (cur != null && !(cur instanceof LogoTwoToneDrawable)) {
+            if (cur != null && !(cur instanceof LogoTwoToneDrawable)
+                    && !(cur instanceof DeferredLogoDrawable)) {
                 src = cur;
                 logoSource.put(iv, cur);
             }
             if (src == null) {
-                continue;
+                return;
             }
             String[] keyOut = new String[1];
             Drawable twoTone = buildTwoTone(iv, src, icon, circle, keyOut);
             if (twoTone == null) {
-                continue;
+                return;
             }
             if (keyOut[0].equals(logoApplied.get(iv))) {
-                continue;
+                return;
             }
             iv.setImageDrawable(twoTone);
             logoApplied.put(iv, keyOut[0]);
             log(Log.INFO, TAG, "logo two-tone applied " + keyOut[0]);
+        } catch (Throwable t) {
+            log(Log.WARN, TAG, "logo two-tone failed: " + t);
         }
     }
 
@@ -7188,9 +7293,18 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
      */
     private Drawable buildTwoTone(android.widget.ImageView iv, Drawable src, int iconColor,
                                   int circleColor, String[] keyOut) {
+        android.graphics.Bitmap bmp = buildTwoToneBitmap(iv.getResources(), src,
+                iv.getWidth(), iv.getHeight(), iconColor, circleColor, keyOut);
+        return bmp == null ? null : new LogoTwoToneDrawable(iv.getResources(), bmp);
+    }
+
+    /** 按给定尺寸把原图重映射成两色调位图；资源层 hook 和 View 层替换共用这一份 */
+    android.graphics.Bitmap buildTwoToneBitmap(android.content.res.Resources res, Drawable src,
+                              int w, int h, int iconColor, int circleColor, String[] keyOut) {
+        if (w <= 0 || h <= 0) {
+            return null;
+        }
         try {
-            int w = iv.getWidth();
-            int h = iv.getHeight();
             android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
                     w, h, android.graphics.Bitmap.Config.ARGB_8888);
             android.graphics.Canvas canvas = new android.graphics.Canvas(bmp);
@@ -7236,7 +7350,7 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
                 px[i] = (outA << 24) | (target & 0x00FFFFFF);
             }
             bmp.setPixels(px, 0, w, 0, 0, w, h);
-            return new LogoTwoToneDrawable(iv.getResources(), bmp);
+            return bmp;
         } catch (Throwable t) {
             log(Log.WARN, TAG, "logo two-tone failed: " + t);
             return null;
@@ -7346,6 +7460,90 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
             super(res, bmp);
             setAntiAlias(true);
         }
+    }
+
+    /**
+     * 资源层拦截阶段还拿不到控件尺寸，所以做成「绘制时再生成」：
+     * 第一次 draw 用当时的 bounds 渲染两色调位图并缓存，尺寸或配色变了再重做。
+     * 这样 logo 那张品牌绿原图从头到尾没有机会上屏。
+     */
+    static final class DeferredLogoDrawable extends android.graphics.drawable.Drawable {
+        private final android.content.res.Resources res;
+        private final android.graphics.drawable.Drawable src;
+        private final android.graphics.Paint paint =
+                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+        private android.graphics.Bitmap bmp;
+        private String key;
+
+        DeferredLogoDrawable(android.content.res.Resources res, android.graphics.drawable.Drawable src) {
+            this.res = res;
+            this.src = src;
+        }
+
+        @Override
+        public void draw(android.graphics.Canvas canvas) {
+            android.graphics.Rect b = getBounds();
+            int w = b.width();
+            int h = b.height();
+            Entry e = sSelf;
+            int icon = e == null ? 0 : e.logoIconColor;
+            int circle = e == null ? 0 : e.logoCircleColor;
+            if (e != null && (icon != 0 || circle != 0) && w > 0 && h > 0) {
+                String want = Integer.toHexString(icon) + "/" + Integer.toHexString(circle)
+                        + "/" + w + "x" + h;
+                if (bmp == null || bmp.isRecycled() || !want.equals(key)) {
+                    android.graphics.Bitmap nb =
+                            e.buildTwoToneBitmap(res, src, w, h, icon, circle, null);
+                    if (nb != null) {
+                        if (bmp != null && !bmp.isRecycled()) {
+                            bmp.recycle();
+                        }
+                        bmp = nb;
+                        key = want;
+                    }
+                }
+                if (bmp != null && !bmp.isRecycled()) {
+                    canvas.drawBitmap(bmp, null, b, paint);
+                    return;
+                }
+            }
+            src.setBounds(b);
+            src.draw(canvas);
+        }
+
+        @Override
+        public void setAlpha(int alpha) {
+            paint.setAlpha(alpha);
+        }
+
+        @Override
+        public void setColorFilter(android.graphics.ColorFilter cf) {
+            paint.setColorFilter(cf);
+        }
+
+        @Override
+        public int getOpacity() {
+            return android.graphics.PixelFormat.TRANSLUCENT;
+        }
+
+        @Override
+        public int getIntrinsicWidth() {
+            return src.getIntrinsicWidth();
+        }
+
+        @Override
+        public int getIntrinsicHeight() {
+            return src.getIntrinsicHeight();
+        }
+    }
+
+    /** 资源层命中 logo 时，把原 drawable 包一层「绘制时两色调」 */
+    public static android.graphics.drawable.Drawable wrapLogoDrawable(
+            android.content.res.Resources res, android.graphics.drawable.Drawable src) {
+        if (src == null || src instanceof DeferredLogoDrawable) {
+            return src;
+        }
+        return new DeferredLogoDrawable(res, src);
     }
 
     /** 按资源 id 名收集面板里所有同 id 的 View（候选栏 / 剪贴板面板可能各有一个 logo） */
@@ -7784,6 +7982,12 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
             new java.util.concurrent.atomic.AtomicInteger();
 
     private boolean miuiBlurLogged;
+    /** 按 host（承载模糊的 View 类名）各打一条，便于分辨底栏 / 按键面板 / 弹层各自有没有挂上 */
+    private final java.util.HashSet<String> blurLoggedHosts = new java.util.HashSet<>();
+
+    private boolean blurLogOnce(String host) {
+        return blurLoggedHosts.add(host);
+    }
 
     /**
      * HyperOS（澎湃 OS）原生面板背景模糊。
@@ -7798,14 +8002,24 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
     private int miuiBlurAppliedRadius = -1;
 
     private void applyMiuiPanelBlur(View target, float radiusPx) {
+        int r = Math.max(0, Math.min(400, Math.round(radiusPx)));
+        if (miuiBlurTargetRef.get() == target && miuiBlurAppliedRadius == r) {
+            return;
+        }
+        miuiBlurTargetRef = new WeakReference<>(target);
+        miuiBlurAppliedRadius = r;
+        applyMiuiPanelBlurRaw(target, r);
+    }
+
+    /** 给弹层（澎湃剪切板 popup）复用同一套 View 级背景模糊；每次弹出都要重挂，不去重 */
+    public static void applyPopupBlur(View target, float radiusPx) {
+        Entry e = sSelf;
+        if (e == null || target == null) return;
+        e.applyMiuiPanelBlurRaw(target, Math.max(0, Math.min(400, Math.round(radiusPx))));
+    }
+
+    private void applyMiuiPanelBlurRaw(View target, int r) {
         try {
-            int r = Math.round(radiusPx);
-            r = Math.max(0, Math.min(400, r));
-            if (miuiBlurTargetRef.get() == target && miuiBlurAppliedRadius == r) {
-                return;
-            }
-            miuiBlurTargetRef = new WeakReference<>(target);
-            miuiBlurAppliedRadius = r;
             // 1) 跨窗口模糊白名单：ViewRootImpl 只在 sIsEnabledPassWindowBlurFilter 为真、
             //    且 mPassWindowBlurFilterData 含本包名时才允许 setPassWindowBlurEnabled(true)。
             Object vri = viewRootImpl(target);
@@ -7875,16 +8089,14 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
                         .invoke(target, 0);
             } catch (Throwable ignore) {
             }
-            if (!miuiBlurLogged) {
-                miuiBlurLogged = true;
+            if (blurLogOnce(target.getClass().getSimpleName())) {
                 probe("miui view blur r=" + r + "px host="
                         + target.getClass().getSimpleName()
                         + " mode=" + modeOk + " pass=" + passOk + " winType=" + winType
                         + " vri=" + (vri != null));
             }
         } catch (Throwable t) {
-            if (!miuiBlurLogged) {
-                miuiBlurLogged = true;
+            if (blurLogOnce("fail:" + target.getClass().getSimpleName())) {
                 probe("miui view blur failed: " + t);
             }
         }
@@ -7972,6 +8184,15 @@ private void installKeyGradientHook(ClassLoader cl) throws Throwable {
     }
 
     /** 关掉小米原生背景模糊（半径 0 + 关闭增强位） */
+    /** 供底栏在窗口动画期间临时关掉模糊用 */
+    public static void clearBarBlur(View target) {
+        Entry e = sSelf;
+        if (e == null || target == null) {
+            return;
+        }
+        e.clearMiuiPanelBlur(target);
+    }
+
     private void clearMiuiPanelBlur(View target) {
         try {
             android.view.View.class.getMethod("setMiBackgroundBlurRadius", int.class)

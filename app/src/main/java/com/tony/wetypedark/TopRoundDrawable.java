@@ -22,9 +22,17 @@ public final class TopRoundDrawable extends Drawable implements Drawable.Callbac
     private int cachedH = 0;
     private float cachedRadius = -1f;
 
+    /** 四角都圆：浮层（剪切板那种四边都不贴屏幕边的）用 */
+    private final boolean allCorners;
+
     public TopRoundDrawable(Drawable inner, float radius) {
+        this(inner, radius, false);
+    }
+
+    public TopRoundDrawable(Drawable inner, float radius, boolean allCorners) {
         this.inner = inner;
         this.radius = radius;
+        this.allCorners = allCorners;
         inner.setCallback(this);
     }
 
@@ -55,7 +63,10 @@ public final class TopRoundDrawable extends Drawable implements Drawable.Callbac
         cachedW = b.width();
         cachedH = b.height();
         cachedRadius = radius;
-        path.set(SquirclePath.buildTop(b.width(), b.height(), radius));
+        path.set(
+                allCorners
+                        ? SquirclePath.buildFull(b.width(), b.height(), radius, 96)
+                        : SquirclePath.buildTop(b.width(), b.height(), radius));
         path.offset(b.left, b.top);
     }
 

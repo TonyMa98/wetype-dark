@@ -78,7 +78,9 @@ internal object MiuiBottomUnlock {
     private var clipboardTreeDumped = false
     private var clipboardWasShowing = false
     private var popupHooksInstalled = false
+    private var logoResHooked = false
     private var currentBarColor = 0
+    private var lastBarLayoutFix = 0L
     private var clipboardShowAt = 0L
     private var miuiClipAnimMs = 0L
     private var miuiClipInterpolator: android.animation.TimeInterpolator? = null
@@ -95,6 +97,7 @@ internal object MiuiBottomUnlock {
     private val tabSelectors = HashSet<android.graphics.drawable.Drawable>()
     private var tabGuard: android.view.ViewTreeObserver.OnPreDrawListener? = null
     private var tabGuardInstalled = false
+    private var tabDarkMode = false
     private var tabFixCount = 0
     private var guardRoot: java.lang.ref.WeakReference<View>? = null
 
@@ -133,13 +136,13 @@ internal object MiuiBottomUnlock {
         // 底栏比皮肤早建，第一次上色只能拿到默认亮灰；皮肤真色落地时再刷一遍
         Entry.setPanelWatcher { c, _ ->
             if (c != 0) {
-                val opaque = if (clipboardWasShowing) clipboardPanelColor()
-                else 0xFF000000.toInt() or (c and 0x00FFFFFF)
-                FkLogBridge.d(
-                    "miui: 皮肤色落地 " + Integer.toHexString(opaque) +
-                        " 当前=" + Integer.toHexString(currentBarColor)
-                )
+                // 底栏永远跟输入法皮肤走；剪切板弹出时不去染它
+                val opaque = 0xFF000000.toInt() or (c and 0x00FFFFFF)
                 if (opaque != currentBarColor) {
+                    FkLogBridge.d(
+                        "miui: 皮肤色落地 " + Integer.toHexString(opaque) +
+                            " 当前=" + Integer.toHexString(currentBarColor)
+                    )
                     runCatching { paintBottomBar(opaque) }
                         .onFailure { FkLogBridge.e("miui: 皮肤色刷新底栏失败", it) }
                 }
@@ -152,6 +155,7 @@ internal object MiuiBottomUnlock {
         hookImeLifecycle(iface)
         hookDeleteNotSupport(iface, injector)
         installPopupHooks(iface)
+        hookLogoResource(iface)
         installAnimatorProbe(iface)
         FkLogBridge.d("miui: 框架侧钩子安装完成")
     }
@@ -277,6 +281,25 @@ internal object MiuiBottomUnlock {
         }
 
         register(inputFrame, root, fullscreen, bottomArea)
+        // 冷启动那几帧底栏还没量出尺寸，applyBarFrost 会在「bar.width <= 0」直接返回，
+        // 之后补色轮询很快就收工，没人再补 —— 表现就是第一次唤起没磨砂。
+        // 这里等它真正有尺寸了补一次上色+挂模糊
+        bottomArea?.let { b ->
+            b.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width <= 0 || v.height <= 0) {
+                    return@addOnLayoutChangeListener
+                }
+                val nowMs = android.os.SystemClock.uptimeMillis()
+                if (nowMs - lastBarLayoutFix < 800L) {
+                    return@addOnLayoutChangeListener
+                }
+                lastBarLayoutFix = nowMs
+                v.post {
+                    runCatching { paintBottomBar() }
+                        .onFailure { FkLogBridge.e("miui: 底栏尺寸就绪补色失败", it) }
+                }
+            }
+        }
         runCatching { paintBottomBar() }
             .onFailure { FkLogBridge.e("miui: 底栏上色失败", it) }
         // 皮肤是在底栏建好之后才贴上去的，这里逐帧盯一会儿，把默认亮灰立刻换掉
@@ -286,12 +309,13 @@ internal object MiuiBottomUnlock {
         val poll = object : Runnable {
             override fun run() {
                 if (!enabledNow()) return
-                val c = if (clipboardWasShowing) clipboardPanelColor() else skinPanelColor()
+                val c = skinPanelColor()
                 if (c != currentBarColor) {
                     runCatching { paintBottomBar(c) }
                         .onFailure { FkLogBridge.e("miui: 底栏补色失败", it) }
                     stable = 0
                 } else {
+                    runCatching { applyBarFrost(c) }
                     stable++
                 }
                 frames++
@@ -732,13 +756,156 @@ internal object MiuiBottomUnlock {
         m.isAccessible = true
         val bg = colorOverride ?: skinPanelColor()
         val content = if (luminance(bg) > 0.55) 0xFF202020.toInt() else 0xFFF5F5F5.toInt()
-        m.invoke(null, true, bg, content, content)
+        // 喂给 MIUI 的底色也要带 alpha：底栏那层是它自己画的，
+        // 给它不透明色就成了一整条实色，磨砂和半透全被盖掉
+        val bgArg = if (HostConfig.frostedEnabled()) translucentPanel(bg) else bg
+        m.invoke(null, true, bgArg, content, content)
         currentBarColor = bg
+        // 皮肤重刷 / 换主题都会重新上色，这里把挂模糊的次数放回去，
+        // 否则前 3 次挂完就再也补不上了
+        barBlurTries = 0
+        applyBarFrost(bg)
         FkLogBridge.d(
             "miui: 底栏上色 bg=" + Integer.toHexString(bg) +
                 " content=" + Integer.toHexString(content) +
                 " override=" + (colorOverride != null)
         )
+    }
+
+    private var barBlurTarget: java.lang.ref.WeakReference<View>? = null
+    private var barBlurTries = 0
+    private var barFrozen = false
+    private var motionWatched = false
+    private val winHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val thawTask = Runnable { if (barFrozen) thawBar() }
+    private var lastWinSig = 0
+    private var winStillSince = 0L
+    private var barBlurAt = 0L
+    private var blurRadiusProbeLogged = false
+    private var barDumped = false
+
+    /** 一次性把底栏子树打出来：到底哪一层在画不透明底 */
+    private fun dumpBarTree(v: View, depth: Int) {
+        val bg = v.background
+        val c = bg?.let { runCatching { colorOfDrawable(it) }.getOrNull() }
+        FkLogBridge.d(
+            "miui bar[" + depth + "] " + v.javaClass.simpleName +
+                " id=" + v.id + " bg=" + bg?.javaClass?.simpleName +
+                " color=" + (c?.let { Integer.toHexString(it) } ?: "-") +
+                " size=" + v.width + "x" + v.height + " vis=" + v.visibility
+        )
+        if (v is ViewGroup && depth < 4) {
+            for (i in 0 until v.childCount) dumpBarTree(v.getChildAt(i), depth + 1)
+        }
+    }
+
+    private var frostGateLogged = false
+
+    private fun applyBarFrost(barColor: Int) {
+        val fr = HostConfig.frostedEnabled()
+        val hyper = HostConfig.isHyperOs()
+        if (!frostGateLogged) {
+            frostGateLogged = true
+            FkLogBridge.d("miui: 磨砂门禁 frosted=" + fr + " hyper=" + hyper + " bar=" + (bottomAreaNow() != null))
+        }
+        if (!fr || !hyper) return
+        val bar = bottomAreaNow() ?: return
+        if (!motionWatched) watchWindowMotion(bar.rootView)
+        if (!barDumped) {
+            barDumped = true
+            dumpBarTree(bar, 0)
+        }
+        val want = translucentPanel(barColor)
+        // 真正画不透明底的是底栏里那层 RelativeLayout，不是外层容器；
+        // 后序遍历，把所有实色底都换成半透，最后命中的那层最深，拿它挂模糊
+        var painted: View? = null
+        fun walk(v: View) {
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+            // 底栏左右那两个按钮的图标就画在 ImageView 的 background 上，
+            // 换成纯色立刻变成白方块，图标直接消失，所以这类一律不碰
+            if (v is android.widget.ImageView) return
+            val bg = v.background ?: return
+            val c = runCatching { colorOfDrawable(bg) }.getOrNull()
+            // 读得出色就按 alpha 判（高亮条 0x33 那种要留），读不出色的实心背景也一并半透化
+            if (c != null && Color.alpha(c) <= 200) return
+            // 只换铺满整条底栏的那层；图标的小圆底是圆形 drawable，拍成纯色就成方块了
+            if (bar.width <= 0 || v.width < bar.width * 0.8f) return
+            v.background = android.graphics.drawable.ColorDrawable(want)
+            painted = v
+        }
+        walk(bar)
+        val target = painted ?: bar
+        // 底栏在 addMiuiBottomView 那一刻还没 attach（vri=null），模糊挂不上，
+        // 等它真正上屏、有尺寸之后再补，挂几次就收手
+        if (!target.isAttachedToWindow || target.width == 0) return
+        // 反复重挂会把宿主窗口的 peekThrough 链打断，整屏变黑（已实测），
+        // 所以不能每帧挂。getMiBackgroundBlurRadius 这个探针在本机恒返回 0、
+        // 没法用来判断“模糊还在不在”，所以回到「同一层最多挂 3 次」：
+        // 这 3 次机会在底栏重新上色（皮肤重刷）时会重新给，够覆盖重建场景
+        if (barBlurTarget?.get() === target && barBlurTries >= 3) return
+        if (barBlurTarget?.get() !== target) barBlurTries = 0
+        barBlurTarget = java.lang.ref.WeakReference(target)
+        barBlurTries++
+        val d = target.resources.displayMetrics.density
+        Entry.applyPopupBlur(target, Entry.blurRadiusDpNow().toFloat() * d)
+        FkLogBridge.d(
+            "miui: 底栏磨砂 bg=" + Integer.toHexString(want) +
+                " layer=" + target.javaClass.simpleName +
+                " blurDp=" + Entry.blurRadiusDpNow() + " try=" + barBlurTries +
+                " size=" + target.width + "x" + target.height
+        )
+    }
+
+    /**
+     * 窗口一动（切换应用的上滑手势、窗口缩放），MIUI 的实时模糊每帧都要重新采样，
+     * 亮色模式下那 10% 透光看着就是在“闪”。这里在窗口移动期间把底栏冻结成不透明实色、
+     * 同时关掉模糊；窗口停稳 260ms 后再挂回磨砂。
+     */
+    private fun watchWindowMotion(decor: View?) {
+        if (motionWatched || decor == null) return
+        motionWatched = true
+        decor.viewTreeObserver.addOnPreDrawListener(
+            object : android.view.ViewTreeObserver.OnPreDrawListener {
+                private val loc = IntArray(2)
+                override fun onPreDraw(): Boolean {
+                    runCatching {
+                        decor.getLocationOnScreen(loc)
+                        val sig = ((loc[0] * 31 + loc[1]) * 31 + decor.height) * 31 + decor.width
+                        val now = android.os.SystemClock.uptimeMillis()
+                        if (sig != lastWinSig) {
+                            lastWinSig = sig
+                            winStillSince = now
+                            freezeBar()
+                            // 解冻不能只靠 onPreDraw 再来一帧：窗口停住后就不再重绘了，
+                            // preDraw 不跑就永远卡在“冻结”状态，磨砂再也回不来
+                            winHandler.removeCallbacks(thawTask)
+                            winHandler.postDelayed(thawTask, 320L)
+                        }
+                    }
+                    return true
+                }
+            })
+    }
+
+    /** 冻结：底栏换成不透明实色，并关掉模糊 */
+    private fun freezeBar() {
+        val t = barBlurTarget?.get() ?: return
+        if (!enabledNow()) return
+        barFrozen = true
+        t.background = android.graphics.drawable.ColorDrawable(
+            0xFF000000.toInt() or (currentBarColor and 0x00FFFFFF))
+        Entry.clearBarBlur(t)
+    }
+
+    /** 解冻：恢复半透，重新挂磨砂 */
+    private fun thawBar() {
+        val t = barBlurTarget?.get()
+        barFrozen = false
+        if (t == null || !enabledNow()) return
+        t.background = android.graphics.drawable.ColorDrawable(translucentPanel(currentBarColor))
+        barBlurTries = 0
+        val d = t.resources.displayMetrics.density
+        Entry.applyPopupBlur(t, Entry.blurRadiusDpNow().toFloat() * d)
     }
 
     // ------------------------------------------- 剪切板弹出时跟它同一个色
@@ -756,13 +923,8 @@ internal object MiuiBottomUnlock {
             paintBottomBar()
             return
         }
-        val sampled = runCatching { sampleClipboardColor(popup) }.getOrNull()
-        FkLogBridge.d(
-            "miui: 剪切板打开 -> 采样色=" +
-                (sampled?.let { Integer.toHexString(it) } ?: "null") +
-                "，底栏跟随"
-        )
-        paintBottomBar(sampled)
+        // 底栏是输入法自己的皮肤区域，剪切板弹出时保持皮肤色，不再跟着染蓝
+        FkLogBridge.d("miui: 剪切板打开 -> 底栏保持皮肤色")
     }
 
     private fun sampleClipboardColor(popup: PopupWindow): Int? {
@@ -816,29 +978,41 @@ internal object MiuiBottomUnlock {
                     }
                 }
             }
-            val bg = v.background ?: continue
-            val c = runCatching { colorOfDrawable(bg) }.getOrNull() ?: continue
-            if (Color.alpha(c) == 0) continue
-            return 0xFF000000.toInt() or (c and 0x00FFFFFF)
+            // 只认模块自己贴上去的面板层；宿主垫底的 e2e2e2 之类不能当皮肤色，
+            // 否则深色皮肤会被判成亮色，整条暗色链路（暗色重绘 / 磨砂 / 半透）全部走错分支
+            continue
         }
         return null
     }
 
     /** 剪切板面板色：深色皮肤统一压到 #121212，亮色皮肤还是跟键盘面板一致 */
     private fun clipboardPanelColor(): Int {
-        val skin = skinPanelColor()
-        return if (luminance(skin) < 0.55) CLIPBOARD_PANEL else skin
+        // 剪切板面板直接用输入法当前皮肤的面板色：亮色模式就是亮色底、暗色模式就是暗色底，
+        // 不透明。跟键盘面板同色，两块才是同一种材质
+        return skinPanelColor()
+    }
+
+    /** 面板色按皮肤原始 alpha 做半透（磨砂才用；关磨砂时仍是不透明） */
+    private fun translucentPanel(opaque: Int): Int {
+        val a = Entry.panelAlphaNow()
+        val alpha = if (a in 8..250) a else 0xE6
+        return (alpha shl 24) or (opaque and 0x00FFFFFF)
     }
 
     /** 当前皮肤的真实面板色：先看窗口上真贴的那层色，再问模块字段，最后退回配置文件 */
     private fun skinPanelColor(): Int {
-        windowPanelColor()?.let { if (luminance(it) < 0.98) return it }
+        // 顺序很重要：模块自己按当前亮/暗/极暗段解析出来的 panelColor 才是真值。
+        // 宿主窗口上那层在刚唤起的前几帧还是 MIUI 的默认亮灰，
+        // 以前优先信它，底栏就被定格成亮灰，跟深色的键盘面板色差一眼可见
+        val own = Entry.panelColorNow()
+        if (own != 0 && luminance(own) < 0.98) {
+            return 0xFF000000.toInt() or (own and 0x00FFFFFF)
+        }
         val applied = Entry.appliedPanelColorNow()
         if (Color.alpha(applied) == 0xFF && luminance(applied) < 0.98) {
             return 0xFF000000.toInt() or (applied and 0x00FFFFFF)
         }
-        val own = Entry.panelColorNow()
-        if (own != 0) return 0xFF000000.toInt() or (own and 0x00FFFFFF)
+        windowPanelColor()?.let { if (luminance(it) < 0.98) return it }
         return opaquePanelColor()
     }
 
@@ -962,11 +1136,55 @@ internal object MiuiBottomUnlock {
         }
     }
 
+    /**
+     * logo 在资源加载这一层就换成我们的两色调版本。
+     * 之前是等面板刷新时再去替换 ImageView 的 drawable，那时绿图已经画过一帧了；
+     * 从 loadDrawable 这里换，绿图根本没有机会上屏。
+     */
+    private fun hookLogoResource(iface: XposedInterface) {
+        if (logoResHooked) return
+        logoResHooked = true
+        runCatching {
+            val cache = HashMap<Int, Boolean>()
+            var n = 0
+            android.content.res.Resources::class.java.declaredMethods
+                .filter { it.name.contains("loadDrawable") }
+                .forEach { m ->
+                    val idx = m.parameterTypes.indexOfFirst { it == Int::class.javaPrimitiveType }
+                    if (idx < 0) return@forEach
+                    runCatching {
+                        hook(iface, m, "miui_logo_res_" + m.parameterCount + "_" + idx) { chain ->
+                            val r = chain.proceed()
+                            val res = chain.getThisObject() as? android.content.res.Resources
+                            val id = (chain.getArg(idx) as? Number)?.toInt()
+                            if (r is Drawable && res != null && id != null &&
+                                isLogoRes(res, id, cache)
+                            ) {
+                                Entry.wrapLogoDrawable(res, r)
+                            } else r
+                        }
+                        n++
+                    }
+                }
+            FkLogBridge.d("miui: logo 资源钩子安装完成 n=" + n)
+        }.onFailure { FkLogBridge.e("miui: logo 资源钩子失败", it) }
+    }
+
+    private fun isLogoRes(
+        res: android.content.res.Resources,
+        id: Int,
+        cache: HashMap<Int, Boolean>
+    ): Boolean = cache.getOrPut(id) {
+        runCatching {
+            val name = res.getResourceName(id)
+            name.endsWith("/icon_logo_grey") || name.endsWith("/icon_logo_grey_dark")
+        }.getOrDefault(false)
+    }
+
     private fun onClipboardShown(popup: PopupWindow) {
         clipboardShowAt = android.os.SystemClock.uptimeMillis()
         runCatching { recolorClipboard(popup) }
-        // 剪切板面板本身已经染成同一只色，底栏跟着它走就没有接缝
-        paintBottomBar(clipboardPanelColor())
+        // 底栏是输入法自己的皮肤区域，剪切板弹出时保持它原本的皮肤深灰，不再跟着染蓝
         clipboardWasShowing = true
     }
 
@@ -980,29 +1198,234 @@ internal object MiuiBottomUnlock {
             FkLogBridge.d("miui: 剪切板卡片没找到，跳过染色")
             return
         }
+        // 圆角外侧那圈是 outside_view 自己的背景（阴影/实色），会把圆角缺口填成一块方色，
+        // 去掉它，圆角外面直接看到键盘面板
+        findByName(cv, "outside_view")?.let { out ->
+            if (out !== card) {
+                val ob = out.background
+                val oc = ob?.let { runCatching { colorOfDrawable(it) }.getOrNull() }
+                // 用透明 Drawable 而不是 null：PopupWindow 靠「背景非空」判定点外部可关
+                out.background = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+                FkLogBridge.d(
+                    "miui: 剪切板外层透明 bg=" + (ob?.javaClass?.simpleName ?: "-") +
+                        " color=" + (oc?.let { Integer.toHexString(it) } ?: "-") +
+                        " pad=" + out.paddingLeft + "," + out.paddingTop
+                )
+            }
+        }
+        // 圆角外侧那圈黑是弹层某一层父容器画的方块底：从卡片一路往上清到窗口根
+        run {
+            var p: View? = cv
+            var last: View? = null
+            var guard = 0
+            while (p != null && guard++ < 10) {
+                if (p !== card) {
+                    val b = p.background
+                    p.background = android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+                    FkLogBridge.d(
+                        "miui: 弹层父层透明 " + p.javaClass.simpleName +
+                            " id=" + p.id + " bg=" + (b?.javaClass?.simpleName ?: "-") +
+                            " color=" + (b?.let { runCatching { colorOfDrawable(it) }.getOrNull() }
+                            ?.let { Integer.toHexString(it) } ?: "-") +
+                            " size=" + p.width + "x" + p.height
+                    )
+                }
+                last = p
+                p = p.parent as? View
+            }
+            // 诊断：把最外层（窗口根）也刷成蓝，看弹层窗口到底有多高、够不够盖住底栏
+            last?.let { top ->
+                FkLogBridge.d("miui: 弹层窗口根 " + top.javaClass.simpleName +
+                    " size=" + top.width + "x" + top.height)
+            }
+        }
         val old = card.background
         val ownRadius = (old as? android.graphics.drawable.GradientDrawable)?.cornerRadius ?: 0f
         // 圆角跟输入法面板一致：自带圆角就用自带的，否则拷键盘面板的圆角
         val radius = if (ownRadius > 0f) ownRadius
         else (skinPanelRadiusPx().takeIf { it > 0f } ?: windowPanelRadius() ?: 0f)
-        val bg = android.graphics.drawable.GradientDrawable()
-        bg.setColor(panel)
-        if (radius > 0f) bg.cornerRadius = radius
-        card.background = bg
-        if (radius > 0f) card.clipToOutline = true
+        // 面板是磨砂半透的，剪切板也跟着半透 + 同一套 View 级模糊，不然两块面板一眼分家
+        // 只在小工具上做：ColorOS 那边还没有给弹层套模糊，先保持实心，别透出按键
+        val frosted = FROST_CLIPBOARD && HostConfig.frostedEnabled() && HostConfig.isHyperOs()
+        // 面板半透时，上半截压在键盘面板上、底栏压在页面内容上，两块蓝必然不一样。
+        // 要让面板和底栏看不出接缝，两边只能用同一个不透明色
+        // 跟键盘面板完全同色，不透明（用户要求 100%）
+        val cardColor = 0xFF000000.toInt() or (panel and 0x00FFFFFF)
+        // 和键盘面板同一套绘制：SquirclePath 平滑圆角 + 同参数顶部高光，
+        // 否则普通 GradientDrawable 的圆角会比面板"小一圈"，高光也接不上
+        val tint = clipboardTint(cardColor)
+        val glow = Entry.newTopGlow(radius)
+        val layers = if (glow != null) arrayOf<android.graphics.drawable.Drawable>(tint, glow)
+        else arrayOf<android.graphics.drawable.Drawable>(tint)
+        card.background = TopRoundDrawable(Entry.PanelLayer(layers, null), radius, false)
+        // 面板要一直盖到底栏：把高度撑到整个弹窗窗口的高度
+        runCatching {
+            val rootV = cv.rootView
+            if (rootV != null && rootV.height > 0 && card.height != rootV.height) {
+                val lp = card.layoutParams
+                if (lp != null) {
+                    lp.height = rootV.height
+                    card.layoutParams = lp
+                }
+            }
+        }
+        card.clipToOutline = false
+        // 剪切板弹层在独立的 popup 子窗口里，跨窗口模糊采样不到下层内容时 MIUI 会铺黑底，
+        // 所以这一层不挂 View 级模糊。键盘面板和底栏的磨砂不经过这里，不受影响
+        if (false && frosted) {
+            val d = card.resources.displayMetrics.density
+            Entry.applyPopupBlur(card, Entry.blurRadiusDpNow().toFloat() * d)
+        }
+        // 四角外那块黑色是 popup 自己的 window background（不在 View 树里，清 View 背景没用）。
+        // 走官方入口把它换成一个同圆角的包装：底下接底栏，所以也只圆上面两角
+        runCatching {
+            val oldBg = popup.background
+            if (radius > 1f && oldBg !is TopRoundDrawable) {
+                val inner = oldBg ?: android.graphics.drawable.ColorDrawable(0xFF000000.toInt())
+                popup.setBackgroundDrawable(TopRoundDrawable(inner, radius, false))
+                FkLogBridge.d(
+                    "miui: 弹层窗口底加圆角 原bg=" + (oldBg?.javaClass?.simpleName ?: "-") +
+                        " r=" + radius
+                )
+            } else {
+                FkLogBridge.d(
+                    "miui: 弹层窗口底跳过 bg=" + (oldBg?.javaClass?.simpleName ?: "-") +
+                        " r=" + radius
+                )
+            }
+        }.onFailure { FkLogBridge.e("miui: 弹层窗口底加圆角失败", it) }
+        // 四角那块黑是 com.miui.phrase 的 popup 窗口根（PopupDecorView）自己画的底，
+        // 不在 inside_view 里，清 View 背景也会被它刷回来：给它套同圆角 + 每帧复位
+        runCatching {
+            val rootV = cv.rootView
+            if (rootV != null && rootV !== card) {
+                applyClipboardRoot(rootV, radius)
+                FkLogBridge.d("miui: 窗口根圆角 " + rootV.javaClass.simpleName +
+                    " r=" + radius + " size=" + rootV.width + "x" + rootV.height)
+            }
+        }.onFailure { FkLogBridge.e("miui: 窗口根圆角失败", it) }
+        // 注意：这里以前有一行把输入法窗口 DecorView 的背景 setBackground(null)，
+        // 是当初查「四角黑」时涂绿实验的残留。它会把 MIUI 给输入法窗口的那层底清掉，
+        // 窗口仍带着 blur 请求却采样不到内容，结果整个 IME 窗口（键盘面板上方那片）
+        // 直接画成黑的，且一直持续到进程重启。不要再加回来。
+        guardClipboardCard(card, radius, cardColor, glow)
+        tabDarkMode = dark
+        registerClipboardTabs(cv)
+        if (tabGuard == null) installTabGuard(cv)
         if (dark) restyleClipboardForDark(cv, card, panel)
         if (!clipboardDetailDumped) {
             clipboardDetailDumped = true
-            dumpClipboardDetail(cv, 0)
+            // 从窗口根开始、等布局完成再 dump，才能看到真正铺满那块深色的是谁
+            val root = cv.rootView ?: cv
+            cv.post { runCatching { dumpClipboardDetail(root, 0) } }
         }
         FkLogBridge.d(
             "miui: 剪切板染色 panel=" + Integer.toHexString(panel) +
+                " card=" + Integer.toHexString(cardColor) +
+                " frosted=" + frosted + " blurDp=" + Entry.blurRadiusDpNow() +
                 " dark=" + dark + " r=" + radius + " 卡片=" + card.javaClass.simpleName
         )
     }
 
-    /** 剪切板最外层的卡片：内容里第一个铺满宽度、带纯色/渐变背景的 ViewGroup */
+    private val clipRootGuarded = java.util.WeakHashMap<View, IntArray>()
+
+    /** 窗口根那层黑底：换成同圆角的，并每帧兜住 MIUI 的复位 */
+    private fun applyClipboardRoot(root: View, radius: Float) {
+        if (radius <= 1f) return
+        fun paint() {
+            val bg = root.background
+            if (bg !is TopRoundDrawable) {
+                // 窗口根这层彻底透明（绿色已改回 0），圆角仍保留，
+                // 免得哪天 MIUI 又把底画回来时是一块方的
+                root.background = TopRoundDrawable(
+                    android.graphics.drawable.ColorDrawable(0x00000000), radius, false)
+            }
+        }
+        paint()
+        if (clipRootGuarded.containsKey(root)) return
+        clipRootGuarded[root] = intArrayOf(0)
+        root.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                val n = clipRootGuarded[root] ?: return true
+                if (n[0] > 200) return true
+                if (root.background !is TopRoundDrawable) {
+                    n[0]++
+                    paint()
+                }
+                return true
+            }
+        })
+    }
+
+    private val clipGuarded = java.util.WeakHashMap<View, IntArray>()
+
+    /**
+     * 剪切板面板的底色：整块统一用传入色（70% 蓝），不做渐变。
+     */
+    private fun clipboardTint(color: Int): android.graphics.drawable.Drawable =
+        android.graphics.drawable.ColorDrawable(color)
+
+    /**
+     * 澎湃弹层每次 layout 都会把 inside_view 的背景刷回它自己的深色块，
+     * 刷回来就又是一块直角实心；这里在每帧绘制前复位成我们的材质。
+     */
+    private fun guardClipboardCard(card: View, radius: Float, cardColor: Int, glow: android.graphics.drawable.Drawable?) {
+        if (clipGuarded.containsKey(card)) return
+        val counter = intArrayOf(0)
+        clipGuarded[card] = counter
+        card.viewTreeObserver.addOnPreDrawListener(object : android.view.ViewTreeObserver.OnPreDrawListener {
+            override fun onPreDraw(): Boolean {
+                if (counter[0] > 200) return true
+                // 高度也要每帧兜一次：第一次拿到窗口根高度时往往是 0，
+                // 撑不上去蓝色就盖不住底栏（只在底栏上另画一层蓝是另一回事）
+                runCatching {
+                    val rv = card.rootView
+                    if (rv != null && rv.height > 0 && card.height != rv.height) {
+                        val lp = card.layoutParams
+                        if (lp != null) {
+                            lp.height = rv.height
+                            card.layoutParams = lp
+                        }
+                    }
+                }
+                if (card.background !is TopRoundDrawable) {
+                    counter[0]++
+                    val layers = if (glow != null) arrayOf<android.graphics.drawable.Drawable>(
+                        clipboardTint(cardColor), glow)
+                    else arrayOf<android.graphics.drawable.Drawable>(clipboardTint(cardColor))
+                    card.background = TopRoundDrawable(Entry.PanelLayer(layers, null), radius, false)
+                    FkLogBridge.d("miui: 剪切板卡片被宿主播回，已复位 #" + counter[0])
+                }
+                return true
+            }
+        })
+    }
+
+    /** 按资源 id 名找节点（剪切板弹层的节点名是稳定的） */
+    private fun findByName(root: View, name: String): View? {
+        var out: View? = null
+        fun walk(v: View) {
+            if (out != null) return
+            val n = if (v.id == View.NO_ID) "" else runCatching {
+                v.resources.getResourceEntryName(v.id)
+            }.getOrDefault("")
+            if (n == name) {
+                out = v
+                return
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        walk(root)
+        return out
+    }
+
+    /** 剪切板最外层的卡片：优先认 inside_view，退路是第一个铺满宽度、带纯色/渐变背景的 ViewGroup */
     private fun findClipboardCard(root: View): View? {
+        val fullW = root.width
+        fun wideEnough(v: View) = fullW <= 0 || v.width >= fullW * 0.8f
+        (findByName(root, "inside_view") as? ViewGroup)?.let {
+            if (it !== root && wideEnough(it)) return it
+        }
         var found: View? = null
         fun walk(v: View, depth: Int) {
             if (found != null || depth > 6) return
@@ -1018,7 +1441,7 @@ internal object MiuiBottomUnlock {
             if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
         }
         walk(root, 0)
-        return found
+        return found?.takeIf { it !== root && wideEnough(it) }
     }
 
     /**
@@ -1088,6 +1511,22 @@ internal object MiuiBottomUnlock {
         guardRoot = java.lang.ref.WeakReference(root)
         installTabGuard(root)
         hookTabTextColor()
+    }
+
+    /**
+     * 「剪贴板 / 常用语」那个切换胶囊：宿主给的外框是固定 49px 圆角的圆角矩形，
+     * 高度 140px 时看着就是个圆角方块。这里把外框圆角改成高度一半，做成真正的胶囊。
+     */
+    private fun capsuleizeTabContainer(tv: View) {
+        val p = tv.parent as? ViewGroup ?: return
+        val bg = p.background as? android.graphics.drawable.GradientDrawable ?: return
+        val h = p.height
+        if (h <= 0) return
+        val want = h / 2f
+        if (kotlin.math.abs(bg.cornerRadius - want) >= 0.5f) {
+            bg.cornerRadius = want
+            p.invalidate()
+        }
     }
 
     /** 宿主每次切标签都会重设文字色（ColorStateList 里是深色），这里统一拦回白色 */
@@ -1171,9 +1610,55 @@ internal object MiuiBottomUnlock {
         }
     }
 
+    /**
+     * 内框（选中态胶囊）统一成真正胶囊：递归钻进 selector / layer-list，把含圆角的
+     * GradientDrawable 圆角改成视图高度的一半。只改圆角，不动颜色，亮暗两种皮肤都适用。
+     */
+    private fun roundTabSelector(tv: View) {
+        val h = tv.height
+        if (h <= 0) return
+        val want = h / 2f
+        fun dig(d: android.graphics.drawable.Drawable?, depth: Int) {
+            if (d == null || depth > 4) return
+            when (d) {
+                is android.graphics.drawable.GradientDrawable -> {
+                    if (kotlin.math.abs(d.cornerRadius - want) >= 0.5f) {
+                        d.cornerRadius = want
+                        tv.invalidate()
+                    }
+                }
+                is android.graphics.drawable.StateListDrawable -> {
+                    for (i in 0 until d.stateCount) dig(d.getStateDrawable(i), depth + 1)
+                }
+                is android.graphics.drawable.LayerDrawable -> {
+                    for (i in 0 until d.numberOfLayers) dig(d.getDrawable(i), depth + 1)
+                }
+                is android.graphics.drawable.RippleDrawable -> {
+                    dig(d.getDrawable(0), depth + 1)
+                }
+                else -> Unit
+            }
+        }
+        runCatching { dig(tv.background, 0) }
+    }
+
+    /** 「剪贴板 / 常用语」这两个标签，不管亮暗都登记进来，好让守卫每帧兜圆角 */
+    private fun registerClipboardTabs(root: View) {
+        fun walk(v: View) {
+            if (v is android.widget.TextView) {
+                val n = runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull()
+                if (n == "clipboard_text" || n == "phrase_text") {
+                    if (clipboardTabs.none { it === v }) clipboardTabs.add(v)
+                }
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        runCatching { walk(root) }
+    }
+
     /** 给「剪贴板 / 常用语」上色：选中胶囊 #616366 + 文字 #FFFFFF */
     private fun styleTab(v: android.widget.TextView) {
-        val r = if (v.height > 0) v.height / 2f else 49f
+        val r = if (v.height > 0) v.height / 2f else 56f
         val sel = android.graphics.drawable.StateListDrawable()
         sel.addState(intArrayOf(android.R.attr.state_selected), capsuleOf(NIGHT_ICON_RING, r))
         sel.addState(intArrayOf(android.R.attr.state_pressed), capsuleOf(NIGHT_ICON_RING, r))
@@ -1189,6 +1674,7 @@ internal object MiuiBottomUnlock {
      * 所以挂一个每帧的守卫：发现被改回去就立刻改回来。
      */
     private fun installTabGuard(root: View) {
+        if (guardRoot?.get() == null) guardRoot = java.lang.ref.WeakReference(root)
         if (tabGuardInstalled) return
         tabGuardInstalled = true
         val g = object : android.view.ViewTreeObserver.OnPreDrawListener {
@@ -1198,6 +1684,11 @@ internal object MiuiBottomUnlock {
                 }
                 for (tv in clipboardTabs) {
                     if (!tv.isAttachedToWindow) continue
+                    runCatching { capsuleizeTabContainer(tv) }
+                    if (!tabDarkMode) {
+                        runCatching { roundTabSelector(tv) }
+                        continue
+                    }
                     var fixed = false
                     if (tv.currentTextColor != NIGHT_ICON_GLYPH) {
                         tv.setTextColor(NIGHT_ICON_GLYPH)
@@ -1208,6 +1699,7 @@ internal object MiuiBottomUnlock {
                         styleTab(tv)
                         fixed = true
                     }
+                    runCatching { roundTabSelector(tv) }
                     if (fixed && tabFixCount < 6) {
                         tabFixCount++
                         FkLogBridge.d(
@@ -1258,7 +1750,7 @@ internal object MiuiBottomUnlock {
 
     /** 诊断：把剪切板每个节点的颜色都打出来，方便逐项定深色配色 */
     private fun dumpClipboardDetail(v: View, depth: Int) {
-        if (depth > 8) return
+        if (depth > 12) return
         val idName = runCatching { v.resources.getResourceEntryName(v.id) }.getOrNull() ?: "-"
         val bg = v.background
         val bgDesc = when (bg) {
@@ -1280,7 +1772,8 @@ internal object MiuiBottomUnlock {
         FkLogBridge.d(
             "miui: D$depth " + v.javaClass.simpleName + " id=" + idName +
                 " vis=" + v.visibility + " bg=" + bgDesc + textDesc + tintDesc +
-                " rect=" + v.left + "," + v.top + "," + v.right + "," + v.bottom
+                " rect=" + v.left + "," + v.top + "," + v.right + "," + v.bottom +
+                " wh=" + v.width + "x" + v.height + " a=" + v.alpha
         )
         if (v is ViewGroup) for (i in 0 until v.childCount) {
             dumpClipboardDetail(v.getChildAt(i), depth + 1)
@@ -1333,7 +1826,10 @@ internal object MiuiBottomUnlock {
     /** 录屏实测：澎湃剪切板展开约 230ms，收起约 110ms */
 
     /** 剪切板面板底色（用户指定，比键盘面板更深一档） */
-    private const val CLIPBOARD_PANEL = 0xFF212121.toInt()
+    /** 剪切板面板跟随键盘做磨砂半透；关掉就回到实心色（模糊不生效时的兜底） */
+    private const val FROST_CLIPBOARD = true
+
+    private const val CLIPBOARD_PANEL = 0xFF0086FF.toInt()
 
     /** 图标那套两色：圆底 + 字形，标签也沿用这一对 */
     private const val NIGHT_ICON_RING = 0xFF555555.toInt()
